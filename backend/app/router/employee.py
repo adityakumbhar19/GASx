@@ -42,5 +42,5 @@ def identify_employee(payload: IdentifyRequest) -> IdentifyResponse:
         message="Employee identified successfully",
         employee_id=employee["employee_id"],
         employee_name=employee["employee_name"],
-        photo_url=f"/photo/{employee['id']}",
+        photo_url=None,
     )

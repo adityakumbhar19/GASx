@@ -29,7 +29,7 @@ def register_scan(payload: IdentifyRequest) -> IdentifyResponse:
             message="Employee identified successfully",
             employee_id=employee["employee_id"],
             employee_name=employee["employee_name"],
-            photo_url=None if employee_directory.use_memory_employees() else f"/photo/{employee['id']}",
+            photo_url=None,
         )
 
     if employee is not None and not employee["duplicate"]:

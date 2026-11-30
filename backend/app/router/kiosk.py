@@ -45,7 +45,7 @@ def tap(card_uid: str) -> TapResponse:
         department=result["department"],
         direction=result["direction"],
         greeting=_greeting(result["employee_name"], result["direction"]),
-        photo_url=f"/photo/{result['id']}",
+        photo_url=None,
         duplicate=result["duplicate"],
     )
 

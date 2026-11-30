@@ -26,8 +26,7 @@ from app.router.voice import router as voice_router
 from app.router.assistant import router as assistant_router
 from app.schemas import HealthResponse
 from app.database import init_db
-from app.employees import use_memory_employees
-from app.seed import seed_employees
+from app.employees import sync_employees_to_db
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
 logger = logging.getLogger("nfc-welcome")
@@ -61,14 +60,16 @@ app.include_router(assistant_router, prefix="/api/v1")
 
 @app.on_event("startup")
 def startup() -> None:
-    if use_memory_employees():
-        logger.warning(
-            "EMPLOYEE_SOURCE=memory: using the hardcoded EMPLOYEES in app/employees.py. "
-            "PostgreSQL is NOT used (no stored attendance, photos or kiosk endpoints)."
+    try:
+        init_db()
+        sync_employees_to_db()
+    except Exception:
+        logger.exception(
+            "PostgreSQL startup failed. Check that the server is running, the database exists, "
+            "and DATABASE_URL in backend/.env is correct."
         )
-        return
-    init_db()
-    seed_employees()
+        raise
+    logger.info("PostgreSQL connected; configured employees and card links are synchronized.")
 
 
 def _error_body(message: str, errors=None) -> dict:

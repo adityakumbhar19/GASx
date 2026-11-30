@@ -79,7 +79,7 @@ class TapResponse(BaseModel):
     department: Optional[str] = None
     direction: str
     greeting: str
-    photo_url: str
+    photo_url: Optional[str] = None
     duplicate: bool = False
 
 
