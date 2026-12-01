@@ -18,6 +18,7 @@ class ExecutedCall:
     user_message: str                 # safe fallback sentence for the client
     device: Optional[str] = None
     ran: bool = False                 # True only if the handler actually executed (not rejected/duplicate)
+    status: Optional[str] = None      # device result status (e.g. state_changed) when the tool reported one
 
 
 def _content(success: bool, message: str, **extra) -> str:
@@ -60,12 +61,8 @@ class ToolExecutor:
             if earlier is not None:
                 if earlier.arguments == arguments:
                     return ExecutedCall(name, arguments, earlier.success, earlier.content, earlier.user_message,
-                                        tool.device, ran=False)
-                return ExecutedCall(name, arguments, False,
-                                    _content(False, f"Conflicting request: {name} was already run this turn with "
-                                                    "different arguments. This call was NOT run. Ask the person "
-                                                    "which they want."),
-                                    "I got conflicting instructions, so please tell me which one you want.", tool.device)
+                                        tool.device, ran=False,status=earlier.status)
+                                   
 
         try:
             result: ToolResult = await tool.handler(arguments, ctx)
@@ -75,7 +72,7 @@ class ToolExecutor:
                                 "Something went wrong while doing that.")
         call = ExecutedCall(name, arguments, result.success,
                             _content(result.success, result.message, **result.data), result.user_message,
-                            tool.device, ran=True)
+                            tool.device, ran=True, status=result.data.get("status"))
         if tool.once_per_turn:
             turn_cache[(name, json.dumps(arguments, sort_keys=True))] = call
         logger.info("Tool %s executed (success=%s)", name, result.success)

@@ -10,7 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
-
+from app.services import mqtt_ack_listener
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -70,6 +70,12 @@ def startup() -> None:
         )
         raise
     logger.info("PostgreSQL connected; configured employees and card links are synchronized.")
+    mqtt_ack_listener.start_listener()      # never raises: the API starts even if MQTT is down
+
+
+@app.on_event("shutdown")
+def shutdown() -> None:
+    mqtt_ack_listener.stop_listener()
 
 
 def _error_body(message: str, errors=None) -> dict:

@@ -5,13 +5,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, Optional
 from zoneinfo import ZoneInfo
-
+from contextlib import closing
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
-    "postgresql://postgres:postgres@localhost:5432/nfc_attendance",
+    "postgresql://postgres:postgres@10.1.2.3:5432/nfc_attendance",
 )
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -124,3 +124,93 @@ def save_photo(employee_id: int, photo: bytes, mime_type: str = "image/jpeg") ->
             """,
             (employee_id, psycopg2.Binary(photo), mime_type),
         )
+
+# ---------------------------------------------------------------------------
+# Light relay acknowledgements (topic relayACK) and latest device state.
+# These helpers close their connection explicitly because they run in polling loops.
+# ---------------------------------------------------------------------------
+
+def _device_key(device_id: str) -> str:
+    return (device_id or "").strip().lower()
+
+
+def record_ack(device_id: str, state: int) -> int:
+    """Store one acknowledgement in the history AND update the latest device state, atomically.
+    Returns the new ack_data.id. An older ack can never overwrite a newer latest-state row."""
+    key = _device_key(device_id)
+    with closing(get_connection()) as connection:
+        with connection, connection.cursor() as cursor:
+            cursor.execute(
+                'INSERT INTO public.ack_data ("NM", state) VALUES (%s, %s) RETURNING id, "timestamp"',
+                (key, state),
+            )
+            ack_id, acked_at = cursor.fetchone()
+            cursor.execute(
+                """
+                INSERT INTO public.device_state (device_id, state, acked_at, ack_id)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (device_id) DO UPDATE
+                SET state = EXCLUDED.state, acked_at = EXCLUDED.acked_at,
+                    ack_id = EXCLUDED.ack_id, updated_at = now()
+                WHERE device_state.ack_id IS NULL OR device_state.ack_id < EXCLUDED.ack_id
+                """,
+                (key, state, acked_at, ack_id),
+            )
+    return ack_id
+
+
+def get_device_state(device_id: str) -> Optional[Dict]:
+    """Latest known relay state: {state: 0|1, acked_at, ack_id, age_seconds} or None if never acknowledged.
+    age_seconds is computed by PostgreSQL (now() - acked_at), so a clock difference between the
+    backend PC and the database PC cannot make an old state look fresh."""
+    key = _device_key(device_id)
+    with closing(get_connection()) as connection, connection.cursor(cursor_factory=RealDictCursor) as cursor:
+        cursor.execute(
+            """
+            SELECT state, acked_at, ack_id,
+                   EXTRACT(EPOCH FROM (now() - acked_at))::float8 AS age_seconds
+            FROM public.device_state
+            WHERE device_id = %s
+            """,
+            (key,),
+        )
+        row = cursor.fetchone()
+        if row is None:     # table not populated yet: fall back to the newest history row
+            cursor.execute(
+                """
+                SELECT state, "timestamp" AS acked_at, id AS ack_id,
+                       EXTRACT(EPOCH FROM (now() - "timestamp"))::float8 AS age_seconds
+                FROM public.ack_data
+                WHERE "NM" = %s AND state IN (0, 1) AND "timestamp" IS NOT NULL
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (key,),
+            )
+            row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def get_latest_ack_id(device_id: str) -> int:
+    """Highest ack_data.id for this device (0 if none). Taken BEFORE publishing a command: only
+    acknowledgements with a larger id can confirm that command."""
+    key = _device_key(device_id)
+    with closing(get_connection()) as connection, connection.cursor() as cursor:
+        cursor.execute('SELECT COALESCE(MAX(id), 0) FROM public.ack_data WHERE "NM" = %s', (key,))
+        return int(cursor.fetchone()[0])
+
+
+def find_ack_after(device_id: str, after_id: int) -> list:
+    """Acknowledgements for this device newer than `after_id`, oldest first: [{id, state}, ...]."""
+    key = _device_key(device_id)
+    with closing(get_connection()) as connection, connection.cursor(cursor_factory=RealDictCursor) as cursor:
+        cursor.execute(
+            """
+            SELECT id, state
+            FROM public.ack_data
+            WHERE "NM" = %s AND id > %s AND state IN (0, 1)
+            ORDER BY id ASC
+            """,
+            (key, after_id),
+        )
+        return [dict(r) for r in cursor.fetchall()]

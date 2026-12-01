@@ -197,59 +197,162 @@ def _outcome(reply: str, executed: List[ExecutedCall]) -> ChatOutcome:
     else:
         action = "device_control_failed"
     last = next((c for c in reversed(ran) if c.device), None)
+    confirmed = last is not None and last.success          # state is reported only when the relay confirmed it
     return ChatOutcome(
         reply=reply, action=action,
         device=last.device if last else None,
-        state=last.arguments.get("state") if last else None,
+        state=last.arguments.get("state") if confirmed else None,
         tool_calls=tuple({"tool": c.tool, "arguments": c.arguments, "success": c.success} for c in executed),
     )
 
 
-async def _run_turn(session: AssistantSession, text: str, llm: LLMService, registry: ToolRegistry,
-                    ) -> Tuple[List[Dict[str, Any]], str, List[ExecutedCall]]:
-    """The tool-calling loop. Returns (messages of this turn, final reply, executed tool calls).
+# async def _run_turn(session: AssistantSession, text: str, llm: LLMService, registry: ToolRegistry,
+#                     ) -> Tuple[List[Dict[str, Any]], str, List[ExecutedCall]]:
+#     """The tool-calling loop. Returns (messages of this turn, final reply, executed tool calls).
 
-    LLM -> (text? done) | (tool calls? validate + execute each, send results back, repeat).
-    After ASSISTANT_MAX_TOOL_ITERATIONS rounds the model is told it may not call tools any more.
-    """
-    system_prompt = context_service.build_system_prompt(session.employee_name, session.department)
-    ctx = ToolContext(session.employee_pk, session.employee_code, session.employee_name, session.department)
+#     LLM -> (text? done) | (tool calls? validate + execute each, send results back, repeat).
+#     After ASSISTANT_MAX_TOOL_ITERATIONS rounds the model is told it may not call tools any more.
+#     """
+#     system_prompt = context_service.build_system_prompt(session.employee_name, session.department)
+#     ctx = ToolContext(session.employee_pk, session.employee_code, session.employee_name, session.department)
+#     executor = ToolExecutor(registry)
+#     schemas = registry.openai_schemas()
+#     history = list(session.messages)
+#     turn: List[Dict[str, Any]] = [{"role": "user", "content": text}]
+#     executed: List[ExecutedCall] = []
+#     turn_cache: Dict[Tuple[str, str], ExecutedCall] = {}
+#     rounds = _max_tool_rounds()
+
+#     round_results: List[ExecutedCall] = []
+#     for call in step.tool_calls:
+#             result = await executor.execute(call.name, call.arguments, ctx, turn_cache)
+#             executed.append(result)
+#             round_results.append(result)
+#             turn.append({"role": "tool", "tool_call_id": call.id, "content": result.content})
+
+#     # A device tool reported a verified outcome (status): the BACKEND words the reply, not the LLM. The
+#     # sentence is fixed per status, so a small or confused model can never claim a success that did not happen.
+#     if any(c.status for c in round_results):
+#             reply = " ".join(dict.fromkeys(c.user_message for c in round_results))
+#             turn.append({"role": "assistant", "content": reply})
+#             return turn, reply, executed
+
+#     raise AssertionError("unreachable")          # the last round always has tool_choice="none"
+
+async def _run_turn(
+    session: AssistantSession,
+    text: str,
+    llm: LLMService,
+    registry: ToolRegistry,
+) -> Tuple[List[Dict[str, Any]], str, List[ExecutedCall]]:
+    """Run the LLM and tool-calling loop for one user message."""
+
+    system_prompt = context_service.build_system_prompt(
+        session.employee_name,
+        session.department,
+    )
+
+    ctx = ToolContext(
+        session.employee_pk,
+        session.employee_code,
+        session.employee_name,
+        session.department,
+    )
+
     executor = ToolExecutor(registry)
     schemas = registry.openai_schemas()
+
     history = list(session.messages)
-    turn: List[Dict[str, Any]] = [{"role": "user", "content": text}]
+    turn: List[Dict[str, Any]] = [
+        {"role": "user", "content": text}
+    ]
+
     executed: List[ExecutedCall] = []
     turn_cache: Dict[Tuple[str, str], ExecutedCall] = {}
+
     rounds = _max_tool_rounds()
 
-    for round_no in range(rounds + 1):
-        choice = "auto" if round_no < rounds else "none"
-        try:
-            step = await llm.complete(system_prompt, history + turn, tools=schemas, tool_choice=choice)
-        except LLMServiceError:
-            if not executed:
-                raise                              # nothing happened yet: fail the request, history untouched
-            # A tool already ran, so never lose that fact: answer from the tool results themselves.
-            logger.warning("LLM failed after tool execution; replying from tool results")
-            reply = " ".join(dict.fromkeys(c.user_message for c in executed))
-            turn.append({"role": "assistant", "content": reply})
+    for round_no in range(rounds):
+        # Ask the LLM what to do next.
+        # On the last round, prevent additional tool calls.
+        tool_choice = "none" if round_no == rounds - 1 else "auto"
+
+        step = await llm.complete(
+            system_instruction=system_prompt,
+            messages=history + turn,
+            tools=schemas,
+            tool_choice=tool_choice,
+        )
+
+        # No tool calls: the LLM has produced its final response.
+        if not step.tool_calls:
+            reply = step.text
+            turn.append({
+                "role": "assistant",
+                "content": reply,
+            })
             return turn, reply, executed
 
-        if not step.tool_calls or choice == "none":
-            reply = step.text or " ".join(dict.fromkeys(c.user_message for c in executed)) or \
-                "I couldn't complete that request."
-            turn.append({"role": "assistant", "content": reply})
-            return turn, reply, executed
+        # Preserve the assistant's tool-call message in OpenAI format.
+        turn.append({
+            "role": "assistant",
+            "content": step.text or None,
+            "tool_calls": [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": call.arguments,
+                    },
+                }
+                for call in step.tool_calls
+            ],
+        })
 
-        turn.append({"role": "assistant", "content": step.text or None, "tool_calls": [
-            {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
-            for c in step.tool_calls]})
+        round_results: List[ExecutedCall] = []
+
+        # Execute every requested tool.
         for call in step.tool_calls:
-            result = await executor.execute(call.name, call.arguments, ctx, turn_cache)
-            executed.append(result)
-            turn.append({"role": "tool", "tool_call_id": call.id, "content": result.content})
+            result = await executor.execute(
+                call.name,
+                call.arguments,
+                ctx,
+                turn_cache,
+            )
 
-    raise AssertionError("unreachable")          # the last round always has tool_choice="none"
+            executed.append(result)
+            round_results.append(result)
+
+            turn.append({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": result.content,
+            })
+
+        # Device outcomes with a status are answered by the backend.
+        # This prevents the LLM from claiming an unconfirmed device action.
+        if any(result.status for result in round_results):
+            reply = " ".join(
+                dict.fromkeys(
+                    result.user_message
+                    for result in round_results
+                    if result.user_message
+                )
+            )
+
+            turn.append({
+                "role": "assistant",
+                "content": reply,
+            })
+
+            return turn, reply, executed
+
+    # Defensive fallback. Normally the last round uses tool_choice="none".
+    raise LLMServiceError(
+        "The assistant could not complete the request. Please try again."
+    )
+
 
 
 async def chat(session_id: str, message: str, llm_provider: Callable[[], LLMService],
