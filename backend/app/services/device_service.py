@@ -33,7 +33,8 @@ from typing import Dict, Optional, Tuple
 from fastapi.concurrency import run_in_threadpool
 
 from app import database
-from app.router.voice import _mqtt_settings, publish_light_state
+# from app.router.voice import _mqtt_settings, publish_light_state
+from app.router.voice import  publish_light_state
 
 logger = logging.getLogger("nfc-welcome.device")
 
